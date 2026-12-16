@@ -22,6 +22,7 @@ globals:
   oSearchConfig: /etc/opensearch/opensearch.yml
   oSearchDashConfig: /etc/opensearch-dashboards/opensearch_dashboards.yml
   lstashPipelineConfig: /etc/logstash/conf.d/logstash-sample.conf
+  caTool: /usr/local/sbin/opensearch-cluster-ca
   protocol: https
   
 onInstall:
@@ -309,95 +310,29 @@ actions:
     - cmd[${nodes.nosqldb.master.id}]: '[ -f /usr/share/opensearch/bin/generate-certs.sh ] && echo true || echo false'
     - setGlobals:
         certGen: ${response.out}
+    - if ('${globals.certGen}' == 'true'):
+      - cmd[nosqldb]: |-
+          set -e
+          url=$(printf '%s' '${baseUrl}' | sed 's|/*$|/scripts/cluster-ca.sh|')
+          curl -fsSL "$url" -o ${globals.caTool}.new
+          chmod 700 ${globals.caTool}.new
+          mv -f ${globals.caTool}.new ${globals.caTool}
+        user: root
 
   createClusterCA:
     # New cluster CA on the master node: its key stays only there, the master node and admin
-    # certificates are re-issued with it. root-ca.pem is installed last.
-    - cmd[${nodes.nosqldb.master.id}]: |-
-        set -e
-        CONF=/etc/opensearch
-        TMP=$(mktemp -d)
-        trap 'rm -rf "$TMP"' EXIT
-        umask 077
-        run() { "$@" 2>>"$TMP/openssl.log" || { cat "$TMP/openssl.log" >&2; exit 1; }; }
-        run openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$TMP/root-ca-key.pem"
-        run openssl req -new -x509 -sha256 -days 3650 -key "$TMP/root-ca-key.pem" -subj "/O=Virtuozzo/OU=OpenSearch/CN=Root CA $(openssl rand -hex 4)" -out "$TMP/root-ca.pem"
-        issue() {
-          run openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/$1-key.pem"
-          run openssl req -new -key "$TMP/$1-key.pem" -subj "$2" -out "$TMP/$1.csr"
-          printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$3" > "$TMP/$1.ext"
-          run openssl x509 -req -sha256 -days 3650 -in "$TMP/$1.csr" -extfile "$TMP/$1.ext" -CA "$TMP/root-ca.pem" -CAkey "$TMP/root-ca-key.pem" -set_serial "0x$(openssl rand -hex 16)" -out "$TMP/$1.pem"
-        }
-        issue esnode "/O=Virtuozzo/OU=node/CN=node${nodes.nosqldb.master.id}" "DNS:node${nodes.nosqldb.master.id}-${env.domain},DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5"
-        issue admin "/O=Virtuozzo/OU=admin/CN=admin" "DNS:admin"
-        install -m 600 -o root -g root "$TMP/root-ca-key.pem" "$CONF/root-ca-key.pem"
-        for f in esnode-key.pem esnode.pem admin-key.pem admin.pem root-ca.pem; do
-          install -m 600 -o opensearch -g opensearch "$TMP/$f" "$CONF/$f"
-        done
-        sed -ci -e '/^plugins\.security\.allow_unsafe_democertificates:/d' -e 's|^\([[:blank:]]*-[[:blank:]]*\)CN=kirk,OU=client,O=client,L=test,C=de[[:blank:]]*$|\1CN=admin,OU=admin,O=Virtuozzo|' "$CONF/opensearch.yml"
+    # certificates are re-issued with it.
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.caTool} init ${nodes.nosqldb.master.id} ${env.domain}
       user: root
 
   issueNodeCert:
     # Node certificate signed by the cluster CA on the master node. The node key never leaves the node,
-    # the CSR and the signed certificate travel as single-line base64 values.
-    - cmd[${nodes.nosqldb.master.id}]: sed -n 's/^plugins\.security\.compliance\.salt:[[:space:]]*//p' /etc/opensearch/opensearch.yml | head -n 1
+    # the CSR and the signed certificate (with the CA and the cluster salt) travel as base64 values.
+    - cmd[${this.nodeId}]: ${globals.caTool} csr ${this.nodeId}
       user: root
-    - setGlobals:
-        clusterSalt: ${response.out}
-    - cmd[${this.nodeId}]: |-
-        set -e
-        CONF=/etc/opensearch
-        rm -f "$CONF/root-ca-key.pem"
-        TMP=$(mktemp -d)
-        trap 'rm -rf "$TMP"' EXIT
-        umask 077
-        run() { "$@" 2>>"$TMP/openssl.log" || { cat "$TMP/openssl.log" >&2; exit 1; }; }
-        run openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$CONF/esnode-key.pem.new"
-        run openssl req -new -key "$CONF/esnode-key.pem.new" -subj "/O=Virtuozzo/OU=node/CN=node${this.nodeId}" -out "$TMP/esnode.csr"
-        base64 -w0 "$TMP/esnode.csr"
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.caTool} sign ${this.nodeId} ${env.domain} ${response.out}
       user: root
-    - cmd[${nodes.nosqldb.master.id}]: |-
-        set -e
-        CONF=/etc/opensearch
-        [ -f "$CONF/root-ca-key.pem" ] || { echo "Cluster CA key $CONF/root-ca-key.pem not found" >&2; exit 1; }
-        TMP=$(mktemp -d)
-        trap 'rm -rf "$TMP"' EXIT
-        umask 077
-        run() { "$@" 2>>"$TMP/openssl.log" || { cat "$TMP/openssl.log" >&2; exit 1; }; }
-        printf '%s' '${response.out}' | base64 -d > "$TMP/esnode.csr"
-        run openssl req -in "$TMP/esnode.csr" -noout -verify > /dev/null
-        subject=$(openssl req -in "$TMP/esnode.csr" -noout -subject -nameopt RFC2253)
-        [ "$subject" = "subject=CN=node${this.nodeId},OU=node,O=Virtuozzo" ] || { echo "Unexpected CSR $subject" >&2; exit 1; }
-        printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "DNS:node${this.nodeId}-${env.domain},DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5" > "$TMP/esnode.ext"
-        run openssl x509 -req -sha256 -days 3650 -in "$TMP/esnode.csr" -extfile "$TMP/esnode.ext" -CA "$CONF/root-ca.pem" -CAkey "$CONF/root-ca-key.pem" -set_serial "0x$(openssl rand -hex 16)" -out "$TMP/esnode.pem"
-        cat "$TMP/esnode.pem" "$CONF/root-ca.pem" | base64 -w0
-      user: root
-    - cmd[${this.nodeId}]: |-
-        set -e
-        CONF=/etc/opensearch
-        TMP=$(mktemp -d)
-        trap 'rm -rf "$TMP"' EXIT
-        umask 077
-        run() { "$@" 2>>"$TMP/openssl.log" || { cat "$TMP/openssl.log" >&2; exit 1; }; }
-        printf '%s' '${response.out}' | base64 -d > "$TMP/bundle.pem"
-        awk -v dir="$TMP" '/-----BEGIN CERTIFICATE-----/ { n++ } n { print > (dir "/cert" n ".pem") }' "$TMP/bundle.pem"
-        [ -s "$TMP/cert1.pem" ] && [ -s "$TMP/cert2.pem" ] || { echo "Malformed certificate bundle" >&2; exit 1; }
-        run openssl verify -CAfile "$TMP/cert2.pem" "$TMP/cert1.pem" > /dev/null
-        [ "$(openssl x509 -in "$TMP/cert1.pem" -noout -pubkey)" = "$(openssl pkey -in "$CONF/esnode-key.pem.new" -pubout)" ] || { echo "Certificate does not match the node key" >&2; exit 1; }
-        install -m 600 -o opensearch -g opensearch "$TMP/cert1.pem" "$CONF/esnode.pem"
-        install -m 600 -o opensearch -g opensearch "$CONF/esnode-key.pem.new" "$CONF/esnode-key.pem"
-        rm -f "$CONF/esnode-key.pem.new"
-        install -m 600 -o opensearch -g opensearch "$TMP/cert2.pem" "$CONF/root-ca.pem"
-        rm -f "$CONF/admin.pem" "$CONF/admin-key.pem"
-        salt='${globals.clusterSalt}'
-        if [ -n "$salt" ]; then
-          if grep -q '^plugins\.security\.compliance\.salt:' "$CONF/opensearch.yml"; then
-            sed -ci -e "s|^\(plugins\.security\.compliance\.salt:\).*|\1 $salt|" "$CONF/opensearch.yml"
-          else
-            echo "plugins.security.compliance.salt: $salt" >> "$CONF/opensearch.yml"
-          fi
-        fi
-        sed -ci -e '/^plugins\.security\.allow_unsafe_democertificates:/d' -e 's|^\([[:blank:]]*-[[:blank:]]*\)CN=kirk,OU=client,O=client,L=test,C=de[[:blank:]]*$|\1CN=admin,OU=admin,O=Virtuozzo|' "$CONF/opensearch.yml"
+    - cmd[${this.nodeId}]: ${globals.caTool} install ${response.out}
       user: root
 
   detectProtocol:
