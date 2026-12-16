@@ -1,11 +1,11 @@
 #!/bin/bash
-# Shared per-cluster CA for OpenSearch nodes, driven by auto-clustering/auto-cluster.jps.
-# The CA key stays on the master node only; a node key never leaves its node.
+# jcm: Jelastic cluster manager for the OpenSearch cluster, driven by auto-clustering/auto-cluster.jps.
 #
-#   init <masterNodeId> <envDomain>         master: new CA, master node and admin certificates
-#   csr <nodeId>                            node:   new node key, prints its CSR (base64)
-#   sign <nodeId> <envDomain> <csr>         master: signs the CSR, prints "<cert>.<ca>.<salt>" (each base64)
-#   install <bundle>                        node:   installs the output of "sign"
+# Shared per-cluster CA: its key stays on the master node only; a node key never leaves its node.
+#   createClusterCA <masterNodeId> <envDomain>     master: new CA, master node and admin certificates
+#   createNodeCsr <nodeId>                         node:   new node key, prints its CSR (base64)
+#   signNodeCsr <nodeId> <envDomain> <csr>         master: signs the CSR, prints "<cert>.<ca>.<salt>" (each base64)
+#   installNodeCert <bundle>                       node:   installs the output of signNodeCsr
 set -e
 
 CONF=/etc/opensearch
@@ -29,14 +29,14 @@ sign_csr() {
     -set_serial "0x$(openssl rand -hex 16)" -out "$TMP/$1.pem"
 }
 
-# Drop the demo certificate settings: the admin DN becomes the one issued by "init".
+# Drop the demo certificate settings: the admin DN becomes the one issued by createClusterCA.
 use_cluster_certs() {
   sed -ci -e '/^plugins\.security\.allow_unsafe_democertificates:/d' \
     -e 's|^\([[:blank:]]*-[[:blank:]]*\)CN=kirk,OU=client,O=client,L=test,C=de[[:blank:]]*$|\1CN=admin,OU=admin,O=Virtuozzo|' "$YML"
 }
 
-cmd_init() {
-  [ $# -eq 2 ] || die "Usage: $0 init <masterNodeId> <envDomain>"
+createClusterCA() {
+  [ $# -eq 2 ] || die "Usage: $0 createClusterCA <masterNodeId> <envDomain>"
   node_id "$1"
   run openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$TMP/root-ca-key.pem"
   run openssl req -new -x509 -sha256 -days 3650 -key "$TMP/root-ca-key.pem" \
@@ -56,8 +56,8 @@ cmd_init() {
   use_cluster_certs
 }
 
-cmd_csr() {
-  [ $# -eq 1 ] || die "Usage: $0 csr <nodeId>"
+createNodeCsr() {
+  [ $# -eq 1 ] || die "Usage: $0 createNodeCsr <nodeId>"
   node_id "$1"
   rm -f "$CONF/root-ca-key.pem"
   run openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$CONF/esnode-key.pem.new"
@@ -65,8 +65,8 @@ cmd_csr() {
   b64 "$TMP/esnode.csr"
 }
 
-cmd_sign() {
-  [ $# -eq 3 ] || die "Usage: $0 sign <nodeId> <envDomain> <csr>"
+signNodeCsr() {
+  [ $# -eq 3 ] || die "Usage: $0 signNodeCsr <nodeId> <envDomain> <csr>"
   node_id "$1"
   [ -f "$CONF/root-ca-key.pem" ] || die "Cluster CA key $CONF/root-ca-key.pem not found"
   printf '%s' "$3" | base64 -d > "$TMP/esnode.csr"
@@ -80,8 +80,8 @@ cmd_sign() {
   printf '%s.%s.%s' "$(b64 "$TMP/esnode.pem")" "$(b64 "$CONF/root-ca.pem")" "$(printf '%s' "$salt" | b64)"
 }
 
-cmd_install() {
-  [ $# -eq 1 ] || die "Usage: $0 install <bundle>"
+installNodeCert() {
+  [ $# -eq 1 ] || die "Usage: $0 installNodeCert <bundle>"
   local cert ca salt
   IFS=. read -r cert ca salt <<< "$1"
   printf '%s' "$cert" | base64 -d > "$TMP/esnode.pem"
@@ -108,6 +108,6 @@ cmd_install() {
 cmd=$1
 shift || true
 case $cmd in
-  init|csr|sign|install) "cmd_$cmd" "$@" ;;
-  *) die "Usage: $0 init|csr|sign|install ..." ;;
+  createClusterCA|createNodeCsr|signNodeCsr|installNodeCert) "$cmd" "$@" ;;
+  *) die "Usage: $0 createClusterCA|createNodeCsr|signNodeCsr|installNodeCert ..." ;;
 esac

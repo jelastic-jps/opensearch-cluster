@@ -22,7 +22,7 @@ globals:
   oSearchConfig: /etc/opensearch/opensearch.yml
   oSearchDashConfig: /etc/opensearch-dashboards/opensearch_dashboards.yml
   lstashPipelineConfig: /etc/logstash/conf.d/logstash-sample.conf
-  caTool: /usr/local/sbin/opensearch-cluster-ca
+  jcm: /usr/local/sbin/jcm
   protocol: https
   
 onInstall:
@@ -313,26 +313,26 @@ actions:
     - if ('${globals.certGen}' == 'true'):
       - cmd[nosqldb]: |-
           set -e
-          url=$(printf '%s' '${baseUrl}' | sed 's|/*$|/scripts/cluster-ca.sh|')
-          curl -fsSL "$url" -o ${globals.caTool}.new
-          chmod 700 ${globals.caTool}.new
-          mv -f ${globals.caTool}.new ${globals.caTool}
+          url=$(printf '%s' '${baseUrl}' | sed 's|/*$|/scripts/jcm.sh|')
+          curl -fsSL "$url" -o ${globals.jcm}.new
+          chmod 700 ${globals.jcm}.new
+          mv -f ${globals.jcm}.new ${globals.jcm}
         user: root
 
   createClusterCA:
     # New cluster CA on the master node: its key stays only there, the master node and admin
     # certificates are re-issued with it.
-    - cmd[${nodes.nosqldb.master.id}]: ${globals.caTool} init ${nodes.nosqldb.master.id} ${env.domain}
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} createClusterCA ${nodes.nosqldb.master.id} ${env.domain}
       user: root
 
   issueNodeCert:
     # Node certificate signed by the cluster CA on the master node. The node key never leaves the node,
     # the CSR and the signed certificate (with the CA and the cluster salt) travel as base64 values.
-    - cmd[${this.nodeId}]: ${globals.caTool} csr ${this.nodeId}
+    - cmd[${this.nodeId}]: ${globals.jcm} createNodeCsr ${this.nodeId}
       user: root
-    - cmd[${nodes.nosqldb.master.id}]: ${globals.caTool} sign ${this.nodeId} ${env.domain} ${response.out}
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} signNodeCsr ${this.nodeId} ${env.domain} ${response.out}
       user: root
-    - cmd[${this.nodeId}]: ${globals.caTool} install ${response.out}
+    - cmd[${this.nodeId}]: ${globals.jcm} installNodeCert ${response.out}
       user: root
 
   detectProtocol:
