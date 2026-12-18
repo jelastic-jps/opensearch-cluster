@@ -322,15 +322,15 @@ actions:
   createClusterCA:
     # New cluster CA on the master node: its key stays only there, the master node and admin
     # certificates are re-issued with it.
-    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} createClusterCA ${nodes.nosqldb.master.id} ${env.domain}
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} createClusterCA
       user: root
 
   issueNodeCert:
     # Node certificate signed by the cluster CA on the master node. The node key never leaves the node,
     # the CSR and the signed certificate (with the CA and the cluster salt) travel as base64 values.
-    - cmd[${this.nodeId}]: ${globals.jcm} createNodeCsr ${this.nodeId}
+    - cmd[${this.nodeId}]: ${globals.jcm} createNodeCsr
       user: root
-    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} signNodeCsr ${this.nodeId} ${env.domain} ${response.out}
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} signNodeCsr ${this.nodeId} ${response.out}
       user: root
     - cmd[${this.nodeId}]: ${globals.jcm} installNodeCert ${response.out}
       user: root
