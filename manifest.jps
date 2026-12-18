@@ -1,6 +1,6 @@
 type: install
 version: '1.9.1'
-baseUrl: https://raw.githubusercontent.com/jelastic-jps/opensearch-cluster/main
+baseUrl: https://raw.githubusercontent.com/sych74/opensearch-cluster/JE-77488
 name: OpenSearch Cluster
 id: opensearch-dashboard
 logo: /images/opensearch-logo.png
@@ -18,5 +18,7 @@ nodes:
     fixedCloudlets: 8
     cloudlets: 16
     cluster:
-      is_opensearchdashboards: ${settings.is_opensearchdashboards}
-      is_logstash: ${settings.is_logstash}
+      jps: ${baseUrl}/auto-clustering/auto-cluster.jps
+      settings:
+        is_opensearchdashboards: ${settings.is_opensearchdashboards}
+        is_logstash: ${settings.is_logstash}

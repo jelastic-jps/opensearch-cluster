@@ -4,7 +4,7 @@ name: OpenSearch Stack
 id: opensearch
 logo: /images/logo.png
 
-baseUrl: https://raw.githubusercontent.com/jelastic-jps/opensearch-cluster/main/
+baseUrl: https://raw.githubusercontent.com/sych74/opensearch-cluster/JE-77488/
 
 targetNodes: none
 nodeGroupAlias:
@@ -22,6 +22,7 @@ globals:
   oSearchConfig: /etc/opensearch/opensearch.yml
   oSearchDashConfig: /etc/opensearch-dashboards/opensearch_dashboards.yml
   lstashPipelineConfig: /etc/logstash/conf.d/logstash-sample.conf
+  jcm: /usr/local/sbin/jcm
   protocol: https
   
 onInstall:
@@ -64,6 +65,7 @@ onAfterClone:
   - reInstallClusteringLogic
   
 onAfterServiceScaleOut[nosqldb]:
+- detectCertGeneration
 - forEach(osnode:event.response.nodes):
     addNodeToCluster:
       nodeId: ${@osnode.id}
@@ -129,6 +131,7 @@ actions:
         message: OpenSearch admin password changed successfully. 
 
   clusterInit:
+    - detectCertGeneration
     - cmd[nosqldb]: |-
         sudo service opensearch stop;
         sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
@@ -137,6 +140,8 @@ actions:
         sed -ci -e '/^discovery.type: single-node/d' ${globals.oSearchConfig};
         sed -ci -e 's/opensearch-master/node${nodes.nosqldb.master.id}/g' ${globals.oSearchConfig};
         echo 'cluster.initial_master_nodes: ["node${nodes.nosqldb.master.id}"]' >> ${globals.oSearchConfig};
+    - if ('${globals.certGen}' == 'true'):
+      - createClusterCA
     - startAndWait:
         nodeId: ${nodes.nosqldb.master.id}
     - cmd[${nodes.nosqldb.master.id}]: |-
@@ -173,6 +178,9 @@ actions:
       user: root
     - cmd[nosqldb]: |-
         sed -ci -e 's/discovery.seed_hosts: \[/discovery.seed_hosts: \[\"${this.nodeAddress}\",/' ${globals.oSearchConfig};
+    - if ('${globals.certGen}' == 'true'):
+      - issueNodeCert:
+          nodeId: ${this.nodeId}
     - startAndWait:
         nodeId: ${this.nodeId}
     - if ('${settings.is_logstash}' == 'true'):
@@ -217,6 +225,16 @@ actions:
           nodeAddress: ${@osnode.address}
   
   fixClusterAfterCloneOrMigration:
+    - if (${settings.clone:false}):
+      - detectCertGeneration
+      - if ('${globals.certGen}' == 'true'):
+        - cmd[nosqldb]: service opensearch stop
+          user: root
+        - createClusterCA
+        - forEach(osnode:nodes.nosqldb):
+          - if (${@osnode.id} != ${nodes.nosqldb.master.id}):
+            - issueNodeCert:
+                nodeId: ${@osnode.id}
     - cmd[nosqldb]: |-
         sed -ci -e 's/^discovery.seed_hosts:.*/discovery.seed_hosts: ["${nodes.nosqldb.master.address}"]/g' ${globals.oSearchConfig};
       user: root
@@ -284,6 +302,37 @@ actions:
   enableLogstashService:
     - cmd[lstash]: |-
         systemctl enable logstash.service
+      user: root
+
+  detectCertGeneration:
+    # Images that generate their own TLS material (generate-certs.sh) need a shared per-cluster CA;
+    # older images run with the demo certificates and need no certificate steps.
+    - cmd[${nodes.nosqldb.master.id}]: '[ -f /usr/share/opensearch/bin/generate-certs.sh ] && echo true || echo false'
+    - setGlobals:
+        certGen: ${response.out}
+    - if ('${globals.certGen}' == 'true'):
+      - cmd[nosqldb]: |-
+          set -e
+          url=$(printf '%s' '${baseUrl}' | sed 's|/*$|/scripts/jcm.sh|')
+          curl -fsSL "$url" -o ${globals.jcm}.new
+          chmod 700 ${globals.jcm}.new
+          mv -f ${globals.jcm}.new ${globals.jcm}
+        user: root
+
+  createClusterCA:
+    # New cluster CA on the master node: its key stays only there, the master node and admin
+    # certificates are re-issued with it.
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} createClusterCA
+      user: root
+
+  issueNodeCert:
+    # Node certificate signed by the cluster CA on the master node. The node key never leaves the node,
+    # the CSR and the signed certificate (with the CA and the cluster salt) travel as base64 values.
+    - cmd[${this.nodeId}]: ${globals.jcm} createNodeCsr
+      user: root
+    - cmd[${nodes.nosqldb.master.id}]: ${globals.jcm} signNodeCsr ${this.nodeId} ${response.out}
+      user: root
+    - cmd[${this.nodeId}]: ${globals.jcm} installNodeCert ${response.out}
       user: root
 
   detectProtocol:
