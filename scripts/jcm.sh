@@ -36,8 +36,8 @@ issue() {
         -CA "$TMP/root-ca.pem" -CAkey "$TMP/ca-key.pem" -CAcreateserial -out "$TMP/$1.pem"
 }
 
-case "${1:-}" in
-createClusterCA)
+# no arguments; runs on the master node
+createClusterCA() {
     # CA (only needed to sign the two certificates below, dropped afterwards)
     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$TMP/ca-key.pem"
     openssl req -new -x509 -sha256 -days "$DAYS" -key "$TMP/ca-key.pem" \
@@ -65,9 +65,10 @@ createClusterCA)
            opensearch.yml
 
     chown "$STACK_USER:$STACK_USER" opensearch.yml root-ca.pem esnode.pem esnode-key.pem admin.pem admin-key.pem
-    ;;
+}
 
-createNodeCsr)
+# no arguments; runs on a node other than the master
+createNodeCsr() {
     # a clone copies the master's CA key to every node: only the master node keeps it
     rm -f root-ca-key.pem
 
@@ -78,24 +79,24 @@ createNodeCsr)
     install -m 600 "$TMP/esnode-key.pem" esnode-key.pem.new
 
     base64 -w0 "$TMP/esnode.csr"
-    ;;
+}
 
-signNodeCsr)
-    NODE_ID="${2:-}"
+# $1 - node id, $2 - CSR of the node (base64); runs on the master node
+signNodeCsr() {
     [ -f root-ca-key.pem ] || { echo "Cluster CA key $CONF_DIR/root-ca-key.pem not found" >&2; exit 1; }
 
-    printf '%s' "${3:-}" | base64 -d > "$TMP/esnode.csr"
+    printf '%s' "$2" | base64 -d > "$TMP/esnode.csr"
     install -m 600 root-ca.pem     "$TMP/root-ca.pem"
     install -m 600 root-ca-key.pem "$TMP/ca-key.pem"
 
     # the CSR of node<ID>: its hostname (node<ID>-<env domain>) is the CN and the DNS name of the certificate
     CSR_SUBJECT="$(openssl req -in "$TMP/esnode.csr" -noout -subject -nameopt RFC2253 2>/dev/null || true)"
-    if [[ "$NODE_ID" =~ ^[0-9]+$ ]] &&
-        [[ "$CSR_SUBJECT" =~ ^subject=CN=(node$NODE_ID-[A-Za-z0-9.-]+),OU=node,O=$ORG$ ]] &&
+    if [[ "$1" =~ ^[0-9]+$ ]] &&
+        [[ "$CSR_SUBJECT" =~ ^subject=CN=(node$1-[A-Za-z0-9.-]+),OU=node,O=$ORG$ ]] &&
         openssl req -in "$TMP/esnode.csr" -noout -verify >/dev/null 2>&1; then
         HOST="${BASH_REMATCH[1]}"
     else
-        echo "Unexpected CSR of node '$NODE_ID': $CSR_SUBJECT" >&2
+        echo "Unexpected CSR of node '$1': $CSR_SUBJECT" >&2
         exit 1
     fi
 
@@ -107,10 +108,11 @@ signNodeCsr)
     # the cluster shares the master's salt; base64 never contains '.', so it separates the values safely
     SALT="$(sed -n 's/^plugins\.security\.compliance\.salt:[[:space:]]*//p' opensearch.yml | head -n 1)"
     printf '%s.%s.%s' "$(base64 -w0 "$TMP/esnode.pem")" "$(base64 -w0 "$TMP/root-ca.pem")" "$(printf '%s' "$SALT" | base64 -w0)"
-    ;;
+}
 
-installNodeCert)
-    IFS=. read -r CERT CA SALT <<< "${2:-}"
+# $1 - output of signNodeCsr; runs on the node of createNodeCsr
+installNodeCert() {
+    IFS=. read -r CERT CA SALT <<< "$1"
     printf '%s' "$CERT" | base64 -d > "$TMP/esnode.pem"
     printf '%s' "$CA" | base64 -d > "$TMP/root-ca.pem"
     SALT="$(printf '%s' "$SALT" | base64 -d)"
@@ -138,10 +140,15 @@ installNodeCert)
            opensearch.yml
 
     chown "$STACK_USER:$STACK_USER" opensearch.yml root-ca.pem esnode.pem esnode-key.pem
-    ;;
+}
 
-*)
-    echo "Usage: $0 createClusterCA|createNodeCsr|signNodeCsr <nodeId> <csr>|installNodeCert <bundle>" >&2
-    exit 1
-    ;;
+case "${1:-}" in
+    createClusterCA) createClusterCA ;;
+    createNodeCsr)   createNodeCsr ;;
+    signNodeCsr)     signNodeCsr "${2:-}" "${3:-}" ;;
+    installNodeCert) installNodeCert "${2:-}" ;;
+    *)
+        echo "Usage: $0 createClusterCA|createNodeCsr|signNodeCsr <nodeId> <csr>|installNodeCert <bundle>" >&2
+        exit 1
+        ;;
 esac
