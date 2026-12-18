@@ -1,12 +1,13 @@
 #!/bin/bash
-# Generates shared per-cluster TLS material (CA, node and admin certificates) in the same format as
-# the image's generate-certs.sh, which runs only on single nodes. Cluster nodes must keep a shared CA.
+# Generates shared per-cluster TLS material (CA, node and admin certificates) to replace
+# the per-container certificates of generate-certs.sh on the OpenSearch cluster nodes.
 #
-# jcm (Jelastic cluster manager), called by auto-clustering/auto-cluster.jps:
-#   createClusterCA                master: new CA, node and admin certificates, unique salt
-#   createNodeCsr                  node:   new node key, prints its CSR (base64)
-#   signNodeCsr <nodeId> <csr>     master: signs the CSR, prints "<cert>.<ca>.<salt>" (each base64)
-#   installNodeCert <bundle>       node:   installs the output of signNodeCsr
+# Runs from auto-clustering/auto-cluster.jps as "jcm <command>". Only the master node keeps
+# the CA key. Cluster nodes must keep a shared CA.
+#   createClusterCA              master: CA, node and admin certificates, unique salt
+#   createNodeCsr                node:   node key, prints its CSR (base64)
+#   signNodeCsr <nodeId> <csr>   master: prints the node certificate, CA and salt (base64, '.' separated)
+#   installNodeCert <bundle>     node:   installs the output of signNodeCsr
 
 set -euo pipefail
 
@@ -26,24 +27,21 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 umask 077
 
-die() { echo "$*" >&2; exit 1; }
+# $1 - file prefix, $2 - subject, $3 - subjectAltName
+issue() {
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/$1-key.pem"   # PKCS#8
+    openssl req -new -key "$TMP/$1-key.pem" -subj "$2" -out "$TMP/$1.csr"
+    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$3" > "$TMP/$1.ext"
+    openssl x509 -req -sha256 -days "$DAYS" -in "$TMP/$1.csr" -extfile "$TMP/$1.ext" \
+        -CA "$TMP/root-ca.pem" -CAkey "$TMP/ca-key.pem" -CAcreateserial -out "$TMP/$1.pem"
+}
 
-createClusterCA() {
-    [ $# -eq 0 ] || die "Usage: $0 createClusterCA"
-
+case "${1:-}" in
+createClusterCA)
     # CA (only needed to sign the two certificates below, dropped afterwards)
     openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$TMP/ca-key.pem"
     openssl req -new -x509 -sha256 -days "$DAYS" -key "$TMP/ca-key.pem" \
         -subj "/O=$ORG/OU=OpenSearch/CN=Root CA $(openssl rand -hex 4)" -out "$TMP/root-ca.pem"
-
-    # $1 - file prefix, $2 - subject, $3 - subjectAltName
-    issue() {
-        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/$1-key.pem"   # PKCS#8
-        openssl req -new -key "$TMP/$1-key.pem" -subj "$2" -out "$TMP/$1.csr"
-        printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$3" > "$TMP/$1.ext"
-        openssl x509 -req -sha256 -days "$DAYS" -in "$TMP/$1.csr" -extfile "$TMP/$1.ext" \
-            -CA "$TMP/root-ca.pem" -CAkey "$TMP/ca-key.pem" -CAcreateserial -out "$TMP/$1.pem"
-    }
 
     # RID:1.2.3.4.5.5 marks the certificate as a node certificate for the security plugin
     issue esnode "/O=$ORG/OU=node/CN=$HOST" "DNS:$HOST,DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5"
@@ -67,83 +65,83 @@ createClusterCA() {
            opensearch.yml
 
     chown "$STACK_USER:$STACK_USER" opensearch.yml root-ca.pem esnode.pem esnode-key.pem admin.pem admin-key.pem
-}
+    ;;
 
-createNodeCsr() {
-    [ $# -eq 0 ] || die "Usage: $0 createNodeCsr"
-
+createNodeCsr)
     # a clone copies the master's CA key to every node: only the master node keeps it
     rm -f root-ca-key.pem
 
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out esnode-key.pem.new   # PKCS#8
-    openssl req -new -key esnode-key.pem.new -subj "/O=$ORG/OU=node/CN=$HOST" -out "$TMP/esnode.csr"
+    # node key (kept as esnode-key.pem.new until its certificate is installed)
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/esnode-key.pem"   # PKCS#8
+    openssl req -new -key "$TMP/esnode-key.pem" -subj "/O=$ORG/OU=node/CN=$HOST" -out "$TMP/esnode.csr"
+
+    install -m 600 "$TMP/esnode-key.pem" esnode-key.pem.new
+
     base64 -w0 "$TMP/esnode.csr"
-}
+    ;;
 
-signNodeCsr() {
-    [ $# -eq 2 ] || die "Usage: $0 signNodeCsr <nodeId> <csr>"
-    [[ $1 =~ ^[0-9]+$ ]] || die "Invalid node id '$1'"
-    [ -f root-ca-key.pem ] || die "Cluster CA key $CONF_DIR/root-ca-key.pem not found"
+signNodeCsr)
+    NODE_ID="${2:-}"
+    [ -f root-ca-key.pem ] || { echo "Cluster CA key $CONF_DIR/root-ca-key.pem not found" >&2; exit 1; }
 
-    printf '%s' "$2" | base64 -d > "$TMP/esnode.csr"
-    openssl req -in "$TMP/esnode.csr" -noout -verify >/dev/null
+    printf '%s' "${3:-}" | base64 -d > "$TMP/esnode.csr"
+    install -m 600 root-ca.pem     "$TMP/root-ca.pem"
+    install -m 600 root-ca-key.pem "$TMP/ca-key.pem"
 
-    # the node hostname (node<ID>-<env domain>) is its CN and DNS name, as in generate-certs.sh
-    local subject host salt
-    subject="$(openssl req -in "$TMP/esnode.csr" -noout -subject -nameopt RFC2253)"
-    [[ $subject =~ ^subject=CN=(node$1-[A-Za-z0-9.-]+),OU=node,O=$ORG$ ]] || die "Unexpected CSR $subject"
-    host="${BASH_REMATCH[1]}"
+    # the CSR of node<ID>: its hostname (node<ID>-<env domain>) is the CN and the DNS name of the certificate
+    CSR_SUBJECT="$(openssl req -in "$TMP/esnode.csr" -noout -subject -nameopt RFC2253 2>/dev/null || true)"
+    if [[ "$NODE_ID" =~ ^[0-9]+$ ]] &&
+        [[ "$CSR_SUBJECT" =~ ^subject=CN=(node$NODE_ID-[A-Za-z0-9.-]+),OU=node,O=$ORG$ ]] &&
+        openssl req -in "$TMP/esnode.csr" -noout -verify >/dev/null 2>&1; then
+        HOST="${BASH_REMATCH[1]}"
+    else
+        echo "Unexpected CSR of node '$NODE_ID': $CSR_SUBJECT" >&2
+        exit 1
+    fi
 
     # RID:1.2.3.4.5.5 marks the certificate as a node certificate for the security plugin
-    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' \
-        "DNS:$host,DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5" > "$TMP/esnode.ext"
+    printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth,clientAuth\n' "DNS:$HOST,DNS:localhost,IP:127.0.0.1,RID:1.2.3.4.5.5" > "$TMP/esnode.ext"
     openssl x509 -req -sha256 -days "$DAYS" -in "$TMP/esnode.csr" -extfile "$TMP/esnode.ext" \
-        -CA root-ca.pem -CAkey root-ca-key.pem -CAserial "$TMP/ca.srl" -CAcreateserial -out "$TMP/esnode.pem"
+        -CA "$TMP/root-ca.pem" -CAkey "$TMP/ca-key.pem" -CAcreateserial -out "$TMP/esnode.pem"
 
-    # the cluster shares the master's salt; base64 never contains '.', so it separates the fields safely
-    salt="$(sed -n 's/^plugins\.security\.compliance\.salt:[[:space:]]*//p' opensearch.yml | head -n 1)"
-    printf '%s.%s.%s' "$(base64 -w0 "$TMP/esnode.pem")" "$(base64 -w0 root-ca.pem)" "$(printf '%s' "$salt" | base64 -w0)"
-}
+    # the cluster shares the master's salt; base64 never contains '.', so it separates the values safely
+    SALT="$(sed -n 's/^plugins\.security\.compliance\.salt:[[:space:]]*//p' opensearch.yml | head -n 1)"
+    printf '%s.%s.%s' "$(base64 -w0 "$TMP/esnode.pem")" "$(base64 -w0 "$TMP/root-ca.pem")" "$(printf '%s' "$SALT" | base64 -w0)"
+    ;;
 
-installNodeCert() {
-    [ $# -eq 1 ] || die "Usage: $0 installNodeCert <bundle>"
+installNodeCert)
+    IFS=. read -r CERT CA SALT <<< "${2:-}"
+    printf '%s' "$CERT" | base64 -d > "$TMP/esnode.pem"
+    printf '%s' "$CA" | base64 -d > "$TMP/root-ca.pem"
+    SALT="$(printf '%s' "$SALT" | base64 -d)"
 
-    local cert ca salt
-    IFS=. read -r cert ca salt <<< "$1"
-    printf '%s' "$cert" | base64 -d > "$TMP/esnode.pem"
-    printf '%s' "$ca" | base64 -d > "$TMP/root-ca.pem"
-    salt="$(printf '%s' "$salt" | base64 -d)"
-    [ -s "$TMP/esnode.pem" ] && [ -s "$TMP/root-ca.pem" ] || die "Malformed certificate bundle"
-    # createClusterCA sets a hex salt: anything else must not reach the sed expression below
-    [[ $salt =~ ^[[:alnum:]]*$ ]] || die "Unexpected cluster salt"
-    [ -f esnode-key.pem.new ] || die "Node key $CONF_DIR/esnode-key.pem.new not found"
-    openssl verify -CAfile "$TMP/root-ca.pem" "$TMP/esnode.pem" >/dev/null
-    [ "$(openssl x509 -in "$TMP/esnode.pem" -noout -pubkey)" = "$(openssl pkey -in esnode-key.pem.new -pubout)" ] \
-        || die "Certificate does not match the node key"
+    # the certificate of the node key from createNodeCsr, signed by the cluster CA; the hex salt of createClusterCA
+    if ! { [ -f esnode-key.pem.new ] && [[ "$SALT" =~ ^[[:alnum:]]*$ ]] &&
+        openssl verify -CAfile "$TMP/root-ca.pem" "$TMP/esnode.pem" >/dev/null 2>&1 &&
+        [[ "$(openssl x509 -in "$TMP/esnode.pem" -noout -pubkey 2>/dev/null)" == "$(openssl pkey -in esnode-key.pem.new -pubout 2>/dev/null)" ]]; }; then
+        echo "Unexpected node certificate bundle" >&2
+        exit 1
+    fi
 
-    install -m 600 "$TMP/root-ca.pem"  root-ca.pem
-    install -m 600 "$TMP/esnode.pem"   esnode.pem
-    install -m 600 esnode-key.pem.new  esnode-key.pem
+    install -m 600 "$TMP/root-ca.pem"   root-ca.pem
+    install -m 600 "$TMP/esnode.pem"     esnode.pem
+    install -m 600 esnode-key.pem.new    esnode-key.pem
     rm -f esnode-key.pem.new
 
-    # only the master node holds the admin certificate
-    rm -f admin.pem admin-key.pem
-
-    # drop the demo admin (kirk) certificate and the helper script bound to it
-    rm -f kirk.pem kirk-key.pem securityadmin_demo.sh
+    # drop the admin certificate (the master node only holds it), the demo admin (kirk) certificate and the helper script bound to it
+    rm -f admin.pem admin-key.pem kirk.pem kirk-key.pem securityadmin_demo.sh
 
     # point the security plugin at the cluster admin certificate, cluster salt, no demo certificates
     sed -i -e '/^plugins\.security\.allow_unsafe_democertificates:/d' \
            -e "$REPLACE_ADMIN_DN" \
-           ${salt:+-e "s|^\(plugins\.security\.compliance\.salt:\).*|\1 $salt|"} \
+           ${SALT:+-e "s|^\(plugins\.security\.compliance\.salt:\).*|\1 $SALT|"} \
            opensearch.yml
 
     chown "$STACK_USER:$STACK_USER" opensearch.yml root-ca.pem esnode.pem esnode-key.pem
-}
+    ;;
 
-cmd="${1:-}"
-shift || true
-case "$cmd" in
-    createClusterCA|createNodeCsr|signNodeCsr|installNodeCert) "$cmd" "$@" ;;
-    *) die "Usage: $0 createClusterCA|createNodeCsr|signNodeCsr|installNodeCert ..." ;;
+*)
+    echo "Usage: $0 createClusterCA|createNodeCsr|signNodeCsr <nodeId> <csr>|installNodeCert <bundle>" >&2
+    exit 1
+    ;;
 esac
